@@ -1,0 +1,463 @@
+package com.pathfinder.mod;
+
+import com.mojang.blaze3d.vertex.PoseStack;
+import com.mojang.blaze3d.vertex.VertexConsumer;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.components.Button;
+import net.minecraft.client.gui.components.EditBox;
+import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.renderer.LevelRenderer;
+import net.minecraft.client.renderer.MultiBufferSource;
+import net.minecraft.client.renderer.RenderType;
+import net.minecraft.core.BlockPos;
+import net.minecraft.network.chat.Component;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.FenceBlock;
+import net.minecraft.world.level.block.WallBlock;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.Vec3;
+import net.minecraftforge.api.distmarker.Dist;
+import net.minecraftforge.client.event.InputEvent;
+import net.minecraftforge.client.event.RenderLevelStageEvent;
+import net.minecraftforge.common.MinecraftForge;
+import net.minecraftforge.eventbus.api.SubscribeEvent;
+import net.minecraftforge.fml.common.Mod;
+import org.lwjgl.glfw.GLFW;
+
+import java.util.*;
+import java.util.concurrent.CompletableFuture;
+
+@Mod(PathFinderMod.MOD_ID)
+public class PathFinderMod {
+    public static final String MOD_ID = "pathfinder";
+    
+    public PathFinderMod() {
+        MinecraftForge.EVENT_BUS.register(new ClientHandler());
+    }
+    
+    // Клиентский обработчик
+    @Mod.EventBusSubscriber(Dist.CLIENT)
+    public static class ClientHandler {
+        private static String targetPlayerName = null;
+        private static List<BlockPos> currentPath = new ArrayList<>();
+        private static long lastUpdateTime = 0;
+        private static final long UPDATE_INTERVAL = 500; // Обновляем путь каждые 0.5 секунды
+        private static boolean isFinding = false;
+        
+        // Обработчик нажатия правого Shift
+        @SubscribeEvent
+        public static void onKey(InputEvent.Key event) {
+            if (event.getKey() == GLFW.GLFW_KEY_RIGHT_SHIFT && event.getAction() == GLFW.GLFW_PRESS) {
+                Minecraft.getInstance().setScreen(new PlayerNameScreen());
+            }
+        }
+        
+        // Рендер подсветки пути
+        @SubscribeEvent
+        public static void onRenderLevel(RenderLevelStageEvent event) {
+            if (event.getStage() != RenderLevelStageEvent.Stage.AFTER_BLOCKS) return;
+            
+            Minecraft mc = Minecraft.getInstance();
+            if (mc.player == null || mc.level == null || currentPath.isEmpty()) return;
+            
+            // Обновляем путь если нужно
+            if (targetPlayerName != null && !isFinding && System.currentTimeMillis() - lastUpdateTime > UPDATE_INTERVAL) {
+                updatePathAsync(mc);
+            }
+            
+            PoseStack poseStack = event.getPoseStack();
+            MultiBufferSource.BufferSource buffer = mc.renderBuffers().bufferSource();
+            VertexConsumer consumer = buffer.getBuffer(RenderType.LINES);
+            
+            poseStack.pushPose();
+            
+            double camX = mc.gameRenderer.getMainCamera().getPosition().x;
+            double camY = mc.gameRenderer.getMainCamera().getPosition().y;
+            double camZ = mc.gameRenderer.getMainCamera().getPosition().z;
+            
+            // Рисуем белые контуры блоков на пути
+            for (int i = 0; i < currentPath.size(); i++) {
+                BlockPos pos = currentPath.get(i);
+                
+                // Размер и яркость контура (ближе к концу пути - ярче)
+                float brightness = 0.7f + (float) i / currentPath.size() * 0.3f;
+                AABB aabb = new AABB(pos.getX(), pos.getY(), pos.getZ(), 
+                                     pos.getX() + 1, pos.getY() + 1, pos.getZ() + 1)
+                            .move(-camX, -camY, -camZ);
+                
+                LevelRenderer.renderLineBox(poseStack, consumer, aabb, 
+                                           brightness, brightness, brightness, 0.8f);
+                
+                // Рисуем маленький шарик над блоком для наглядности
+                if (i % 3 == 0) { // Каждый третий блок, чтобы не спамить
+                    double centerX = pos.getX() + 0.5 - camX;
+                    double centerY = pos.getY() + 0.8 - camY;
+                    double centerZ = pos.getZ() + 0.5 - camZ;
+                    
+                    renderSphere(poseStack, consumer, centerX, centerY, centerZ, 0.15f, 
+                                brightness, brightness, brightness);
+                }
+            }
+            
+            // Рисуем точку над целевым игроком (если он в пределах видимости)
+            if (targetPlayerName != null) {
+                Player target = findPlayerByName(mc, targetPlayerName);
+                if (target != null) {
+                    Vec3 targetPos = target.position();
+                    double x = targetPos.x - camX;
+                    double y = targetPos.y + 1.5 - camY;
+                    double z = targetPos.z - camZ;
+                    
+                    // Яркий белый луч над игроком
+                    renderSphere(poseStack, consumer, x, y, z, 0.3f, 1f, 0.2f, 0.2f);
+                    
+                    // Вертикальная линия вверх
+                    VertexConsumer lineConsumer = buffer.getBuffer(RenderType.LINES);
+                    lineConsumer.vertex(poseStack.last().pose(), (float)x, (float)y, (float)z)
+                               .color(1f, 1f, 1f, 1f).endVertex();
+                    lineConsumer.vertex(poseStack.last().pose(), (float)x, (float)(y + 2), (float)z)
+                               .color(1f, 1f, 1f, 1f).endVertex();
+                }
+            }
+            
+            poseStack.popPose();
+            buffer.endBatch(RenderType.LINES);
+        }
+        
+        private static void renderSphere(PoseStack poseStack, VertexConsumer consumer, 
+                                        double x, double y, double z, float size, 
+                                        float r, float g, float b) {
+            // Упрощённый рендер сферы (кубик)
+            AABB sphere = new AABB(x - size, y - size, z - size, 
+                                  x + size, y + size, z + size);
+            LevelRenderer.renderLineBox(poseStack, consumer, sphere, r, g, b, 1f);
+        }
+        
+        private static void updatePathAsync(Minecraft mc) {
+            if (isFinding) return;
+            isFinding = true;
+            
+            String targetName = targetPlayerName;
+            BlockPos start = mc.player.blockPosition();
+            Player target = findPlayerByName(mc, targetName);
+            
+            if (target == null) {
+                currentPath.clear();
+                isFinding = false;
+                return;
+            }
+            
+            BlockPos goal = target.blockPosition();
+            Level level = mc.level;
+            
+            CompletableFuture.supplyAsync(() -> findWalkablePath(level, start, goal))
+                    .thenAccept(path -> {
+                        currentPath = path;
+                        lastUpdateTime = System.currentTimeMillis();
+                        isFinding = false;
+                    });
+        }
+        
+        private static Player findPlayerByName(Minecraft mc, String name) {
+            if (name == null) return null;
+            return mc.level.players().stream()
+                    .filter(p -> p.getName().getString().equalsIgnoreCase(name))
+                    .findFirst()
+                    .orElse(null);
+        }
+        
+        private static List<BlockPos> findWalkablePath(Level level, BlockPos start, BlockPos goal) {
+            // Расширенный A* алгоритм с учётом проходимости блоков
+            PriorityQueue<Node> openSet = new PriorityQueue<>();
+            Map<BlockPos, Node> allNodes = new HashMap<>();
+            Set<BlockPos> closedSet = new HashSet<>();
+            
+            Node startNode = new Node(start);
+            startNode.g = 0;
+            startNode.h = getHeuristic(start, goal);
+            startNode.f = startNode.h;
+            openSet.add(startNode);
+            allNodes.put(start, startNode);
+            
+            int maxIterations = 5000; // Защита от бесконечного поиска
+            int iterations = 0;
+            
+            while (!openSet.isEmpty() && iterations++ < maxIterations) {
+                Node current = openSet.poll();
+                
+                if (current.pos.equals(goal) || getHeuristic(current.pos, goal) < 2) {
+                    return reconstructPath(current);
+                }
+                
+                closedSet.add(current.pos);
+                
+                for (BlockPos neighbor : getWalkableNeighbors(level, current.pos)) {
+                    if (closedSet.contains(neighbor)) continue;
+                    
+                    double tentativeG = current.g + getMovementCost(level, current.pos, neighbor);
+                    
+                    Node neighborNode = allNodes.getOrDefault(neighbor, new Node(neighbor));
+                    if (!openSet.contains(neighborNode) || tentativeG < neighborNode.g) {
+                        neighborNode.parent = current;
+                        neighborNode.g = tentativeG;
+                        neighborNode.h = getHeuristic(neighbor, goal);
+                        neighborNode.f = neighborNode.g + neighborNode.h;
+                        
+                        if (!openSet.contains(neighborNode)) {
+                            openSet.add(neighborNode);
+                        }
+                        allNodes.put(neighbor, neighborNode);
+                    }
+                }
+            }
+            
+            // Если путь не найден, возвращаем прямую линию (хотя бы примерное направление)
+            return getStraightLinePath(start, goal);
+        }
+        
+        private static List<BlockPos> getWalkableNeighbors(Level level, BlockPos pos) {
+            List<BlockPos> neighbors = new ArrayList<>();
+            
+            // 8 направлений по XZ + возможность подъёма/спуска
+            int[][] directions = {
+                // Горизонтальные
+                {1, 0, 0}, {-1, 0, 0}, {0, 0, 1}, {0, 0, -1},
+                // Диагональные
+                {1, 0, 1}, {1, 0, -1}, {-1, 0, 1}, {-1, 0, -1},
+                // Подъём на 1 блок
+                {1, 1, 0}, {-1, 1, 0}, {0, 1, 1}, {0, 1, -1},
+                {1, 1, 1}, {1, 1, -1}, {-1, 1, 1}, {-1, 1, -1},
+                // Спуск на 1 блок
+                {1, -1, 0}, {-1, -1, 0}, {0, -1, 1}, {0, -1, -1},
+                {1, -1, 1}, {1, -1, -1}, {-1, -1, 1}, {-1, -1, -1},
+                // Подъём на 2 блока (ступеньки)
+                {1, 2, 0}, {-1, 2, 0}, {0, 2, 1}, {0, 2, -1},
+                // Спуск на 2 блока
+                {1, -2, 0}, {-1, -2, 0}, {0, -2, 1}, {0, -2, -1}
+            };
+            
+            for (int[] dir : directions) {
+                BlockPos neighbor = pos.offset(dir[0], dir[1], dir[2]);
+                
+                if (isPositionWalkable(level, neighbor, pos)) {
+                    neighbors.add(neighbor);
+                }
+            }
+            
+            return neighbors;
+        }
+        
+        private static boolean isPositionWalkable(Level level, BlockPos pos, BlockPos from) {
+            // Проверяем блок, на который хотим встать
+            BlockState groundState = level.getBlockState(pos);
+            Block groundBlock = groundState.getBlock();
+            
+            // Непроходимые блоки
+            if (groundBlock == Blocks.LAVA || groundBlock == Blocks.WATER ||
+                groundBlock == Blocks.CACTUS || groundBlock == Blocks.MAGMA_BLOCK ||
+                groundBlock == Blocks.SWEET_BERRY_BUSH || groundBlock == Blocks.FIRE ||
+                groundBlock == Blocks.CAMPFIRE || groundBlock == Blocks.SOUL_CAMPFIRE ||
+                groundBlock == Blocks.POWDER_SNOW || groundBlock == Blocks.BEDROCK) {
+                return false;
+            }
+            
+            // Проверяем блок над головой (должен быть воздух или проходимый)
+            BlockPos headPos = pos.above();
+            BlockState headState = level.getBlockState(headPos);
+            if (!headState.isAir() && !headState.getBlock().canBeReplaced()) {
+                return false;
+            }
+            
+            // Проверяем блок на уровне ног (должен быть проходим или воздух)
+            if (groundState.isAir() || groundBlock.canBeReplaced()) {
+                // Если воздух, то под ним должен быть твёрдый блок (не падаем в пропасть)
+                BlockPos belowPos = pos.below();
+                BlockState belowState = level.getBlockState(belowPos);
+                if (belowState.isAir() || belowState.getBlock().canBeReplaced()) {
+                    return false;
+                }
+            }
+            
+            // Проверка на стены/заборы
+            if (groundBlock instanceof WallBlock || groundBlock instanceof FenceBlock) {
+                // Можно проходить через заборы? Для реализма - нет
+                return false;
+            }
+            
+            // Проверка на лестницы/плиты (можно проходить)
+            // Здесь можно добавить дополнительные условия
+            
+            return true;
+        }
+        
+        private static double getMovementCost(Level level, BlockPos from, BlockPos to) {
+            double cost = 1.0;
+            
+            // Диагональное движение дороже
+            if (from.getX() != to.getX() && from.getZ() != to.getZ()) {
+                cost = 1.4;
+            }
+            
+            // Подъём дороже
+            if (to.getY() > from.getY()) {
+                cost *= 1.5;
+            }
+            // Спуск дешевле
+            else if (to.getY() < from.getY()) {
+                cost *= 0.8;
+            }
+            
+            // Проверяем тип блока для дополнительной стоимости
+            BlockState state = level.getBlockState(to);
+            Block block = state.getBlock();
+            
+            if (block == Blocks.SOUL_SAND || block == Blocks.CLAY) {
+                cost *= 1.3; // Медленное движение
+            } else if (block == Blocks.ICE || block == Blocks.PACKED_ICE || block == Blocks.BLUE_ICE) {
+                cost *= 0.7; // Скользко
+            } else if (block == Blocks.COBBLESTONE || block == Blocks.STONE_BRICKS) {
+                cost *= 0.9; // Дороги
+            }
+            
+            return cost;
+        }
+        
+        private static double getHeuristic(BlockPos a, BlockPos b) {
+            // Манхэттенская дистанция + учёт высоты
+            return Math.abs(a.getX() - b.getX()) + 
+                   Math.abs(a.getZ() - b.getZ()) + 
+                   Math.abs(a.getY() - b.getY()) * 0.5;
+        }
+        
+        private static List<BlockPos> reconstructPath(Node node) {
+            List<BlockPos> path = new ArrayList<>();
+            Node current = node;
+            while (current != null) {
+                path.add(0, current.pos);
+                current = current.parent;
+            }
+            return path;
+        }
+        
+        private static List<BlockPos> getStraightLinePath(BlockPos start, BlockPos goal) {
+            List<BlockPos> path = new ArrayList<>();
+            int dx = goal.getX() - start.getX();
+            int dz = goal.getZ() - start.getZ();
+            int steps = Math.max(Math.abs(dx), Math.abs(dz));
+            
+            for (int i = 0; i <= steps; i++) {
+                int x = start.getX() + (int)((double)dx / steps * i);
+                int z = start.getZ() + (int)((double)dz / steps * i);
+                int y = start.getY();
+                
+                // Корректируем Y под ландшафт
+                Minecraft mc = Minecraft.getInstance();
+                if (mc.level != null) {
+                    while (y > 0 && mc.level.getBlockState(new BlockPos(x, y-1, z)).isAir()) {
+                        y--;
+                    }
+                    while (!mc.level.getBlockState(new BlockPos(x, y+1, z)).isAir() && y < 256) {
+                        y++;
+                    }
+                }
+                
+                path.add(new BlockPos(x, y, z));
+            }
+            return path;
+        }
+        
+        // Установка цели
+        public static void setTarget(String name) {
+            targetPlayerName = name;
+            currentPath.clear();
+            lastUpdateTime = 0;
+        }
+        
+        static class Node implements Comparable<Node> {
+            BlockPos pos;
+            Node parent;
+            double g, h, f;
+            
+            Node(BlockPos pos) { this.pos = pos; }
+            
+            @Override
+            public int compareTo(Node other) {
+                return Double.compare(this.f, other.f);
+            }
+        }
+    }
+    
+    // GUI экран
+    public static class PlayerNameScreen extends Screen {
+        private EditBox nameField;
+        
+        public PlayerNameScreen() {
+            super(Component.literal("Навигатор к игроку"));
+        }
+        
+        @Override
+        protected void init() {
+            int centerX = width / 2;
+            int centerY = height / 2;
+            
+            nameField = new EditBox(font, centerX - 100, centerY - 20, 200, 20, 
+                                   Component.literal("Введите ник игрока"));
+            nameField.setMaxLength(32);
+            addRenderableWidget(nameField);
+            
+            addRenderableWidget(Button.builder(Component.literal("Найти и подсветить путь"), button -> {
+                String name = nameField.getValue();
+                if (!name.isEmpty()) {
+                    ClientHandler.setTarget(name);
+                    Minecraft.getInstance().player.displayClientMessage(
+                        Component.literal("§aИщем путь к игроку §e" + name), false);
+                    this.onClose();
+                }
+            }).bounds(centerX - 100, centerY + 10, 200, 20).build());
+            
+            addRenderableWidget(Button.builder(Component.literal("Отменить"), button -> {
+                ClientHandler.setTarget(null);
+                Minecraft.getInstance().player.displayClientMessage(
+                    Component.literal("§cПоиск пути отменён"), false);
+                this.onClose();
+            }).bounds(centerX - 100, centerY + 35, 200, 20).build());
+            
+            addRenderableWidget(Button.builder(Component.literal("Очистить подсветку"), button -> {
+                ClientHandler.setTarget(null);
+                this.onClose();
+            }).bounds(centerX - 100, centerY + 60, 200, 20).build());
+            
+            setFocused(nameField);
+            nameField.setFocused(true);
+        }
+        
+        @Override
+        public void tick() {
+            nameField.tick();
+        }
+        
+        @Override
+        public boolean keyPressed(int keyCode, int scanCode, int modifiers) {
+            if (keyCode == GLFW.GLFW_KEY_ENTER) {
+                String name = nameField.getValue();
+                if (!name.isEmpty()) {
+                    ClientHandler.setTarget(name);
+                    Minecraft.getInstance().player.displayClientMessage(
+                        Component.literal("§aИщем путь к игроку §e" + name), false);
+                    this.onClose();
+                }
+                return true;
+            }
+            return super.keyPressed(keyCode, scanCode, modifiers);
+        }
+        
+        @Override
+        public boolean isPauseScreen() {
+            return false;
+        }
+    }
+}
